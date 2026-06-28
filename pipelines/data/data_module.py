@@ -6,7 +6,8 @@
 
 import torch
 import torchaudio
-import torchvision
+import cv2
+import numpy as np
 from .transforms import AudioTransform, VideoTransform
 
 
@@ -58,7 +59,15 @@ class AVSRDataLoader:
 
 
     def load_video(self, data_filename):
-        return torchvision.io.read_video(data_filename, pts_unit='sec')[0].numpy()
+        cap = cv2.VideoCapture(data_filename)
+        frames = []
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        cap.release()
+        return np.array(frames)
 
 
     def audio_process(self, waveform, sample_rate, target_sample_rate=16000):

@@ -5,7 +5,8 @@
 # Apache 2.0  (http://www.apache.org/licenses/LICENSE-2.0)
 
 import warnings
-import torchvision
+import cv2
+import numpy as np
 from ibug.face_detection import RetinaFacePredictor
 from ibug.face_alignment import FANPredictor
 warnings.filterwarnings("ignore")
@@ -21,7 +22,15 @@ class LandmarksDetector:
         self.landmark_detector = FANPredictor(device=device, model=None)
 
     def __call__(self, filename):
-        video_frames = torchvision.io.read_video(filename, pts_unit='sec')[0].numpy()
+        cap = cv2.VideoCapture(filename)
+        frames = []
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        cap.release()
+        video_frames = np.array(frames)
         landmarks = []
         for frame in video_frames:
             detected_faces = self.face_detector(frame, rgb=False)

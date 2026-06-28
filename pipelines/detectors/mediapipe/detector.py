@@ -4,54 +4,72 @@
 # Copyright 2021 Imperial College London (Pingchuan Ma)
 # Apache 2.0  (http://www.apache.org/licenses/LICENSE-2.0)
 
-import warnings
-import torchvision
-import mediapipe as mp
 import os
+import urllib.request
 import cv2
+import mediapipe as mp
 import numpy as np
+
+_MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
+_MODEL_PATH = os.path.join(_MODEL_DIR, "blaze_face_short_range.tflite")
+_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/face_detector/"
+    "blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+)
+
+
+def _ensure_model():
+    if not os.path.exists(_MODEL_PATH):
+        os.makedirs(_MODEL_DIR, exist_ok=True)
+        print(f"Downloading face detector model to {_MODEL_PATH}...")
+        urllib.request.urlretrieve(_MODEL_URL, _MODEL_PATH)
 
 
 class LandmarksDetector:
     def __init__(self):
-        self.mp_face_detection = mp.solutions.face_detection
-        self.short_range_detector = self.mp_face_detection.FaceDetection(min_detection_confidence=0.5, model_selection=0)
-        self.full_range_detector = self.mp_face_detection.FaceDetection(min_detection_confidence=0.5, model_selection=1)
+        _ensure_model()
+        options = mp.tasks.vision.FaceDetectorOptions(
+            base_options=mp.tasks.BaseOptions(model_asset_path=_MODEL_PATH),
+            running_mode=mp.tasks.vision.RunningMode.IMAGE,
+            min_detection_confidence=0.5,
+        )
+        self.detector = mp.tasks.vision.FaceDetector.create_from_options(options)
 
     def __call__(self, filename):
-        video_frames = torchvision.io.read_video(filename, pts_unit='sec')[0].numpy()
-        landmarks = self.detect(video_frames, self.full_range_detector)
-        if all(element is None for element in landmarks):
-            landmarks = self.detect(video_frames, self.short_range_detector)
-            assert any(l is not None for l in landmarks), "Cannot detect any frames in the video"
+        cap = cv2.VideoCapture(filename)
+        frames = []
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        cap.release()
+        video_frames = np.array(frames)
+        landmarks = self.detect(video_frames)
+        assert any(l is not None for l in landmarks), "Cannot detect any frames in the video"
         return landmarks
 
-    def detect(self, video_frames, detector):
+    def detect(self, video_frames):
         landmarks = []
         for frame in video_frames:
-            results = detector.process(frame)
-            if not results.detections:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame)
+            result = self.detector.detect(mp_image)
+            if not result.detections:
                 landmarks.append(None)
                 continue
-            face_points = []
-            for idx, detected_faces in enumerate(results.detections):
-                max_id, max_size = 0, 0
-                bboxC = detected_faces.location_data.relative_bounding_box
-                ih, iw, ic = frame.shape
-                bbox = int(bboxC.xmin * iw), int(bboxC.ymin * ih), int(bboxC.width * iw), int(bboxC.height * ih)
-                bbox_size = (bbox[2] - bbox[0]) + (bbox[3] - bbox[1])
+            ih, iw = frame.shape[:2]
+            max_id, max_size = 0, 0
+            for idx, detection in enumerate(result.detections):
+                bbox = detection.bounding_box
+                bbox_size = (bbox.width - bbox.origin_x) + (bbox.height - bbox.origin_y)
                 if bbox_size > max_size:
                     max_id, max_size = idx, bbox_size
-                lmx = [
-                    [int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(0).value].x * iw),
-                     int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(0).value].y * ih)],
-                    [int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(1).value].x * iw),
-                     int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(1).value].y * ih)],
-                    [int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(2).value].x * iw),
-                     int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(2).value].y * ih)],
-                    [int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(3).value].x * iw),
-                     int(detected_faces.location_data.relative_keypoints[self.mp_face_detection.FaceKeyPoint(3).value].y * ih)],
-                    ]
-                face_points.append(lmx)
-            landmarks.append(np.array(face_points[max_id]))
+            kps = result.detections[max_id].keypoints
+            lmx = [
+                [int(kps[0].x * iw), int(kps[0].y * ih)],
+                [int(kps[1].x * iw), int(kps[1].y * ih)],
+                [int(kps[2].x * iw), int(kps[2].y * ih)],
+                [int(kps[3].x * iw), int(kps[3].y * ih)],
+            ]
+            landmarks.append(np.array(lmx))
         return landmarks

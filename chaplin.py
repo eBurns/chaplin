@@ -1,16 +1,46 @@
 import cv2
+import re
 import time
-from ollama import AsyncClient
-from pydantic import BaseModel
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pynput import keyboard
 import asyncio
+import sounddevice as sd
+from kokoro import KPipeline
+from ollama import AsyncClient as OllamaClient
 
 
-class ChaplinOutput(BaseModel):
-    list_of_changes: str
-    corrected_text: str
+# Common contractions that appear as merged lowercase words in VSR output
+_CONTRACTIONS = {
+    "dont": "don't", "cant": "can't", "wont": "won't", "didnt": "didn't",
+    "isnt": "isn't", "arent": "aren't", "wasnt": "wasn't", "werent": "weren't",
+    "hasnt": "hasn't", "havent": "haven't", "hadnt": "hadn't",
+    "wouldnt": "wouldn't", "couldnt": "couldn't", "shouldnt": "shouldn't",
+    "mustnt": "mustn't", "neednt": "needn't",
+    "im": "I'm", "ive": "I've", "id": "I'd",
+    "youre": "you're", "youve": "you've", "youll": "you'll", "youd": "you'd",
+    "hes": "he's", "shes": "she's", "theyre": "they're",
+    "theyve": "they've", "theyll": "they'll", "theyd": "they'd",
+    "were": "we're", "weve": "we've", "well": "we'll", "wed": "we'd",
+    "thats": "that's", "whats": "what's", "whos": "who's", "wont": "won't",
+    "theres": "there's", "heres": "here's", "wheres": "where's",
+    "its": "it's", "lets": "let's",
+}
+
+
+def _rule_based(raw: str) -> str:
+    """Lowercase + contractions + trailing punctuation. Fast pre-clean before LLM."""
+    text = raw.lower().strip()
+
+    def fix_word(m):
+        word = m.group(0)
+        return _CONTRACTIONS.get(word, word)
+    text = re.sub(r"\b[a-z']+\b", fix_word, text)
+
+    if text and text[-1] not in '.!?':
+        text += '.'
+
+    return text
 
 
 class Chaplin:
@@ -30,24 +60,27 @@ class Chaplin:
         self.frame_interval = 1 / self.fps
         self.frame_compression = 25
 
-        # setup keyboard controller for typing
-        self.kbd_controller = keyboard.Controller()
+        # TTS pipeline (American English)
+        self.tts_pipeline = KPipeline(lang_code='a')
+        self.tts_voice = 'af_heart'
 
-        # setup async ollama client
-        self.ollama_client = AsyncClient()
+        # ollama client for contextual correction
+        self.ollama_client = OllamaClient()
+        self.llm_model = 'llama3.2:3b'
+        self.llm_timeout = 8.0  # seconds before falling back to rule-based
 
         # setup asyncio event loop in background thread
         self.loop = asyncio.new_event_loop()
         self.async_thread = ThreadPoolExecutor(max_workers=1)
         self.async_thread.submit(self._run_event_loop)
 
-        # sequence tracking to ensure outputs are typed in order
-        self.next_sequence_to_type = 0
-        self.current_sequence = 0  # counter for assigning sequence numbers
-        self.typing_lock = None  # will be created in async loop
+        # sequence tracking to ensure outputs are spoken in order
+        self.next_sequence_to_speak = 0
+        self.current_sequence = 0
+        self.speaking_lock = None
         self._init_async_resources()
 
-        # setup global hotkey for toggling recording with option/alt key
+        # setup global hotkey for toggling recording with alt key
         self.hotkey = keyboard.GlobalHotKeys({
             '<alt>': self.toggle_recording
         })
@@ -58,91 +91,93 @@ class Chaplin:
         self.loop.run_forever()
 
     def _init_async_resources(self):
-        """Initialize async resources in the async loop"""
         future = asyncio.run_coroutine_threadsafe(
             self._create_async_lock(), self.loop)
-        future.result()  # wait for it to complete
+        future.result()
 
     async def _create_async_lock(self):
-        """Create asyncio.Lock and Condition in the event loop's context"""
-        self.typing_lock = asyncio.Lock()
-        self.typing_condition = asyncio.Condition(self.typing_lock)
+        self.speaking_lock = asyncio.Lock()
+        self.speaking_condition = asyncio.Condition(self.speaking_lock)
 
     def toggle_recording(self):
-        # toggle recording when alt/option key is pressed
         self.recording = not self.recording
 
-    async def correct_output_async(self, output, sequence_num):
-        # perform inference on the raw output to get back a "correct" version
-        response = await self.ollama_client.chat(
-            model='qwen3:4b',
-            messages=[
-                {
-                    'role': 'system',
-                    'content': f"You are an assistant that helps make corrections to the output of a lipreading model. The text you will receive was transcribed using a video-to-text system that attempts to lipread the subject speaking in the video, so the text will likely be imperfect. The input text will also be in all-caps, although your respose should be capitalized correctly and should NOT be in all-caps.\n\nIf something seems unusual, assume it was mistranscribed. Do your best to infer the words actually spoken, and make changes to the mistranscriptions in your response. Do not add more words or content, just change the ones that seem to be out of place (and, therefore, mistranscribed). Do not change even the wording of sentences, just individual words that look nonsensical in the context of all of the other words in the sentence.\n\nAlso, add correct punctuation to the entire text. ALWAYS end each sentence with the appropriate sentence ending: '.', '?', or '!'. \n\nReturn the corrected text in the format of 'list_of_changes' and 'corrected_text'."
-                },
-                {
-                    'role': 'user',
-                    'content': f"Transcription:\n\n{output}"
-                }
-            ],
-            format=ChaplinOutput.model_json_schema()
-        )
+    def _speak(self, text):
+        """Blocking TTS playback — runs in executor to avoid blocking event loop."""
+        for _, _, audio in self.tts_pipeline(text, voice=self.tts_voice):
+            sd.play(audio, samplerate=24000)
+            sd.wait()
 
-        # get only the corrected text
-        chat_output = ChaplinOutput.model_validate_json(
-            response['message']['content'])
+    async def _llm_correct(self, pre_cleaned: str) -> str:
+        """Contextual word correction + comma insertion. Input is already lowercased/cleaned."""
+        try:
+            response = await asyncio.wait_for(
+                self.ollama_client.chat(
+                    model=self.llm_model,
+                    think=False,
+                    options={"temperature": 0.1},
+                    messages=[
+                        {
+                            'role': 'system',
+                            'content': (
+                                "You receive lowercase lipreading output that may have mistranscribed words. "
+                                "Do two things only: (1) fix words that don't fit the context, "
+                                "(2) add commas where they improve natural reading. "
+                                "Do not change capitalization or add/remove other words. "
+                                "Return only the corrected sentence, nothing else."
+                            )
+                        },
+                        {'role': 'user', 'content': pre_cleaned}
+                    ]
+                ),
+                timeout=self.llm_timeout
+            )
+            return response['message']['content'].strip()
+        except asyncio.TimeoutError:
+            print("\033[33mLLM timeout — skipping contextual correction\033[0m")
+            return pre_cleaned
+        except Exception as e:
+            print(f"\033[33mLLM error ({e}) — skipping contextual correction\033[0m")
+            return pre_cleaned
 
-        # if last character isn't a sentence ending (happens sometimes), add a period
-        chat_output.corrected_text = chat_output.corrected_text.strip()
-        if chat_output.corrected_text[-1] not in ['.', '?', '!']:
-            chat_output.corrected_text += '.'
+    async def speak_async(self, output, sequence_num):
+        pre_cleaned = _rule_based(output)
+        corrected = await self._llm_correct(pre_cleaned)
 
-        # add space at the end
-        chat_output.corrected_text += ' '
+        print(f"\n\033[48;5;22m\033[97m\033[1m CORRECTED \033[0m: {corrected}\n")
 
-        # wait until it's this task's turn to type
-        async with self.typing_condition:
-            while self.next_sequence_to_type != sequence_num:
-                await self.typing_condition.wait()
+        async with self.speaking_condition:
+            while self.next_sequence_to_speak != sequence_num:
+                await self.speaking_condition.wait()
 
-            # this task's turn to type the corrected text
-            self.kbd_controller.type(chat_output.corrected_text)
+            await self.loop.run_in_executor(None, self._speak, corrected)
 
-            # increment sequence and notify next task
-            self.next_sequence_to_type += 1
-            self.typing_condition.notify_all()
+            self.next_sequence_to_speak += 1
+            self.speaking_condition.notify_all()
 
-        return chat_output.corrected_text
+        return corrected
 
     def perform_inference(self, video_path):
-        # perform inference on the video with the vsr model
         output = self.vsr_model(video_path)
 
-        # print the raw output to console
         print(f"\n\033[48;5;21m\033[97m\033[1m RAW OUTPUT \033[0m: {output}\n")
 
-        # assign sequence number for this task
         sequence_num = self.current_sequence
         self.current_sequence += 1
 
-        # start the async LLM correction (non-blocking) with sequence number
         asyncio.run_coroutine_threadsafe(
-            self.correct_output_async(output, sequence_num),
+            self.speak_async(output, sequence_num),
             self.loop
         )
 
-        # return immediately without waiting for correction
         return {
             "output": output,
             "video_path": video_path
         }
 
     def start_webcam(self):
-        # init webcam
         cap = cv2.VideoCapture(0)
 
-        # set webcam resolution, and get frame dimensions
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640 // self.res_factor)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480 // self.res_factor)
         frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -158,7 +193,6 @@ class Chaplin:
         while True:
             key = cv2.waitKey(1) & 0xFF
             if key == ord('q'):
-                # remove any remaining videos that were saved to disk
                 for file in os.listdir():
                     if file.startswith(self.output_prefix) and file.endswith('.mp4'):
                         os.remove(file)
@@ -166,87 +200,67 @@ class Chaplin:
 
             current_time = time.time()
 
-            # conditional ensures that the video is recorded at the correct frame rate
             if current_time - last_frame_time >= self.frame_interval:
                 ret, frame = cap.read()
                 if ret:
-                    # frame compression
-                    encode_param = [
-                        int(cv2.IMWRITE_JPEG_QUALITY), self.frame_compression]
+                    encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), self.frame_compression]
                     _, buffer = cv2.imencode('.jpg', frame, encode_param)
-                    compressed_frame = cv2.imdecode(
-                        buffer, cv2.IMREAD_GRAYSCALE)
+                    compressed_frame = cv2.imdecode(buffer, cv2.IMREAD_GRAYSCALE)
 
                     if self.recording:
                         if out is None:
-                            output_path = self.output_prefix + \
-                                str(time.time_ns() // 1_000_000) + '.mp4'
+                            output_path = self.output_prefix + str(time.time_ns() // 1_000_000) + '.mp4'
                             out = cv2.VideoWriter(
                                 output_path,
                                 cv2.VideoWriter_fourcc(*'mp4v'),
                                 self.fps,
                                 (frame_width, frame_height),
-                                False  # isColor
+                                False
                             )
 
                         out.write(compressed_frame)
-
                         last_frame_time = current_time
 
-                        # circle to indicate recording, only appears in the window and is not present in video saved to disk
-                        cv2.circle(compressed_frame, (frame_width -
-                                                      20, 20), 10, (0, 0, 0), -1)
-
+                        cv2.circle(compressed_frame, (frame_width - 20, 20), 10, (0, 0, 0), -1)
                         frame_count += 1
-                    # check if not recording AND video is at least 2 seconds long
+
                     elif not self.recording and frame_count > 0:
                         if out is not None:
                             out.release()
 
-                        # only run inference if the video is at least 2 seconds long
                         if frame_count >= self.fps * 2:
                             futures.append(self.executor.submit(
                                 self.perform_inference, output_path))
                         else:
                             os.remove(output_path)
 
-                        output_path = self.output_prefix + \
-                            str(time.time_ns() // 1_000_000) + '.mp4'
+                        output_path = self.output_prefix + str(time.time_ns() // 1_000_000) + '.mp4'
                         out = cv2.VideoWriter(
                             output_path,
                             cv2.VideoWriter_fourcc(*'mp4v'),
                             self.fps,
                             (frame_width, frame_height),
-                            False  # isColor
+                            False
                         )
 
                         frame_count = 0
 
-                    # display the frame in the window
                     cv2.imshow('Chaplin', cv2.flip(compressed_frame, 1))
 
-            # ensures that videos are handled in the order they were recorded
             for fut in futures:
                 if fut.done():
                     result = fut.result()
-                    # once done processing, delete the video with the video path
                     os.remove(result["video_path"])
                     futures.remove(fut)
                 else:
                     break
 
-        # release everything
         cap.release()
         if out:
             out.release()
         cv2.destroyAllWindows()
 
-        # stop global hotkey listener
         self.hotkey.stop()
-
-        # stop async event loop
         self.loop.call_soon_threadsafe(self.loop.stop)
         self.async_thread.shutdown(wait=True)
-
-        # shutdown executor
         self.executor.shutdown(wait=True)
