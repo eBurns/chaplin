@@ -16,7 +16,7 @@ def main(cfg):
     print("\n\033[48;5;22m\033[97m\033[1m MODEL LOADED SUCCESSFULLY! \033[0m\n")
 
     # start the webcam video capture
-    chaplin.start_webcam()
+    chaplin.launch_app()
 
 
 if __name__ == '__main__':
